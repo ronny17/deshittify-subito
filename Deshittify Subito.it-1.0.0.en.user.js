@@ -20,7 +20,8 @@
   const PREF_KEY = 'clean_interface:prefs:v1';
   const CACHE_PREFIX = 'clean_interface:cache:v1:';
   const CACHE_TTL_MS = 3 * 60 * 1000;
-  const MAX_PAGES = 20;
+  const PAGES_PER_BATCH = 20;
+  const REQUEST_TIMEOUT_MS = 15000;
   const FETCH_CONCURRENCY = 3;
   const LISTING_SELECTOR = '[data-testid="listing-container"]';
   const VALID_SORTS = new Set(['price-asc', 'price-desc', 'recent', 'original']);
@@ -182,18 +183,33 @@
   async function fetchPage(url, signal) {
     let lastError;
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      const controller = new AbortController();
+      const abortRequest = () => controller.abort();
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, REQUEST_TIMEOUT_MS);
+      if (signal.aborted) {
+        clearTimeout(timer);
+        throw new DOMException('Cancelled', 'AbortError');
+      }
+      signal.addEventListener('abort', abortRequest, { once: true });
       try {
         const response = await fetch(url, {
-          signal,
+          signal: controller.signal,
           credentials: 'same-origin',
           headers: { Accept: 'text/html,application/xhtml+xml' },
         });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         return parsePageHtml(await response.text());
       } catch (error) {
-        if (signal.aborted || error?.name === 'AbortError') throw error;
-        lastError = error;
+        if (signal.aborted) throw error;
+        lastError = timedOut ? new Error('Request timed out') : error;
         if (attempt === 0) await wait(650, signal);
+      } finally {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', abortRequest);
       }
     }
     throw lastError;
@@ -220,27 +236,23 @@
     }
   }
 
-  async function loadDataset(canonical, signal, onProgress) {
-    const cached = readCache(canonical);
-    if (cached) return { ...cached, fromCache: true };
-
-    const first = await fetchPage(pageUrl(canonical, 1), signal);
-    const fullPageCount = Math.max(1, first.totalPages);
-    const pageCount = Math.min(fullPageCount, MAX_PAGES);
+  async function fetchPageRange(canonical, fromPage, toPage, signal, onProgress) {
+    const pageCount = toPage - fromPage + 1;
     const pages = new Array(pageCount);
     const failures = [];
-    pages[0] = first;
-    let completed = 1;
-    onProgress(completed, pageCount);
+    let nextPage = fromPage;
+    let completed = 0;
 
-    let nextPage = 2;
     async function worker() {
       while (!signal.aborted) {
         const pageNumber = nextPage;
         nextPage += 1;
-        if (pageNumber > pageCount) return;
+        if (pageNumber > toPage) return;
         try {
-          pages[pageNumber - 1] = await fetchPage(pageUrl(canonical, pageNumber), signal);
+          pages[pageNumber - fromPage] = await fetchPage(
+            pageUrl(canonical, pageNumber),
+            signal,
+          );
         } catch (error) {
           if (signal.aborted || error?.name === 'AbortError') throw error;
           failures.push({ page: pageNumber, message: error?.message || 'Unknown error' });
@@ -251,10 +263,45 @@
     }
 
     const workers = [];
-    for (let i = 0; i < Math.min(FETCH_CONCURRENCY, pageCount - 1); i += 1) {
+    for (let i = 0; i < Math.min(FETCH_CONCURRENCY, pageCount); i += 1) {
       workers.push(worker());
     }
     await Promise.all(workers);
+    return { pages, failures };
+  }
+
+  async function loadDataset(canonical, signal, onProgress) {
+    const cached = readCache(canonical);
+    if (cached) {
+      if (!Number.isFinite(cached.requestedPageCount)) {
+        cached.requestedPageCount = cached.truncated
+          ? Math.min(PAGES_PER_BATCH, cached.fullPageCount)
+          : cached.fullPageCount;
+      }
+      return { ...cached, fromCache: true };
+    }
+
+    const first = await fetchPage(pageUrl(canonical, 1), signal);
+    const fullPageCount = Math.max(1, first.totalPages);
+    const pageCount = Math.min(fullPageCount, PAGES_PER_BATCH);
+    const pages = new Array(pageCount);
+    const failures = [];
+    pages[0] = first;
+    onProgress(1, pageCount);
+
+    if (pageCount > 1) {
+      const range = await fetchPageRange(
+        canonical,
+        2,
+        pageCount,
+        signal,
+        (done) => onProgress(done + 1, pageCount),
+      );
+      for (let index = 0; index < range.pages.length; index += 1) {
+        pages[index + 1] = range.pages[index];
+      }
+      failures.push(...range.failures);
+    }
 
     const seen = new Set();
     const items = [];
@@ -276,10 +323,11 @@
       items,
       officialTotal,
       fullPageCount,
+      requestedPageCount: pageCount,
       loadedPageCount: pages.filter(Boolean).length,
       galleryCount,
       failures,
-      truncated: fullPageCount > MAX_PAGES,
+      truncated: pageCount < fullPageCount,
       query: first.query,
       fromCache: false,
     };
@@ -397,6 +445,7 @@
     }
     .btn:hover { border-color: #98a2b3; background: var(--soft); }
     .btn:focus-visible { outline: 3px solid rgba(47, 107, 255, .25); outline-offset: 1px; }
+    .btn:disabled { cursor: wait; opacity: .65; }
     .btn.primary { border-color: var(--accent); background: var(--accent); color: #fff; }
     .btn.icon { width: 38px; padding: 0; font-size: 17px; }
     .summary {
@@ -855,12 +904,124 @@
     refs.visibleCount.textContent = 'Error';
   }
 
+  function renderDatasetNotice(run) {
+    const { refs } = run;
+    const dataset = run.dataset;
+    if (!dataset) return;
+    const notices = [];
+    if (dataset.failures.length) {
+      const nums = dataset.failures.map((failure) => failure.page).join(', ');
+      notices.push(`Partial load: unable to load pages ${nums}.`);
+    }
+    if (dataset.truncated) {
+      notices.push(
+        `Too much results: loaded ${dataset.items.length} from the first ${dataset.requestedPageCount} of ${dataset.fullPageCount} pages.`,
+      );
+    }
+    if (!notices.length) {
+      refs.notice.hidden = true;
+      refs.notice.replaceChildren();
+      return;
+    }
+
+    refs.notice.hidden = false;
+    refs.notice.className = 'notice';
+    refs.notice.replaceChildren(document.createTextNode(notices.join(' ')));
+
+    if (dataset.truncated) {
+      const remaining = dataset.fullPageCount - dataset.requestedPageCount;
+      const batchSize = Math.min(PAGES_PER_BATCH, remaining);
+      let label = batchSize === 1
+        ? 'Load one more page'
+        : `Load ${batchSize} more pages`;
+      if (run.loadingMore && run.batchState) {
+        label = `Loading pages ${run.batchState.fromPage}–${run.batchState.toPage}... ${run.batchState.done}/${run.batchState.total}`;
+      }
+      const loadMore = el('button', 'btn', label);
+      loadMore.type = 'button';
+      loadMore.disabled = run.loadingMore;
+      loadMore.addEventListener('click', () => loadAdditionalPages(run));
+      refs.notice.append(loadMore);
+    }
+  }
+
+  async function loadAdditionalPages(run) {
+    const dataset = run.dataset;
+    if (!dataset || run.loadingMore || dataset.requestedPageCount >= dataset.fullPageCount) return;
+    const fromPage = dataset.requestedPageCount + 1;
+    const toPage = Math.min(dataset.fullPageCount, fromPage + PAGES_PER_BATCH - 1);
+    const controller = new AbortController();
+    run.controller = controller;
+    run.loadingMore = true;
+    run.batchState = {
+      fromPage,
+      toPage,
+      done: 0,
+      total: toPage - fromPage + 1,
+    };
+    renderDatasetNotice(run);
+
+    try {
+      const range = await fetchPageRange(
+        run.canonical,
+        fromPage,
+        toPage,
+        controller.signal,
+        (done) => {
+          if (controller.signal.aborted || run.controller !== controller) return;
+          run.batchState.done = done;
+          renderDatasetNotice(run);
+        },
+      );
+      if (controller.signal.aborted || run.controller !== controller) return;
+
+      const seen = new Set(dataset.items.map((item) => item.id));
+      let loadedPages = 0;
+      for (const page of range.pages) {
+        if (!page) continue;
+        loadedPages += 1;
+        dataset.galleryCount += page.galleryCount;
+        dataset.officialTotal = Math.max(dataset.officialTotal, page.total);
+        for (const item of page.items) {
+          if (seen.has(item.id)) continue;
+          seen.add(item.id);
+          dataset.items.push(item);
+        }
+      }
+      dataset.loadedPageCount += loadedPages;
+      dataset.failures = dataset.failures
+        .filter((failure) => failure.page < fromPage || failure.page > toPage)
+        .concat(range.failures)
+        .sort((left, right) => left.page - right.page);
+      if (loadedPages > 0) dataset.requestedPageCount = toPage;
+      dataset.truncated = dataset.requestedPageCount < dataset.fullPageCount;
+      dataset.fromCache = false;
+      if (!dataset.failures.length && !dataset.truncated) {
+        writeCache(run.canonical, dataset);
+      }
+    } catch (error) {
+      if (controller.signal.aborted || error?.name === 'AbortError') return;
+      dataset.failures.push({
+        page: fromPage,
+        message: error?.message || 'Unknown error',
+      });
+    }
+
+    if (run.controller !== controller) return;
+    run.loadingMore = false;
+    run.batchState = null;
+    renderDatasetNotice(run);
+    applyFilters(run);
+  }
+
   async function beginLoad(run) {
     if (run.controller) run.controller.abort();
     const controller = new AbortController();
     run.controller = controller;
     const generation = ++run.generation;
     run.dataset = null;
+    run.loadingMore = false;
+    run.batchState = null;
     showLoading(run);
 
     try {
@@ -883,21 +1044,9 @@
       if (dataset.fromCache) labelParts.push('cached data');
       run.refs.query.textContent = labelParts.join(' · ');
 
-      const notices = [];
-      if (dataset.failures.length) {
-        const nums = dataset.failures.map((failure) => failure.page).join(', ');
-        notices.push(`Partial load: unable to load pages ${nums}.`);
-      }
-      if (dataset.truncated) {
-        notices.push(
-          `Too many pages: loaded the first ${MAX_PAGES} pages.`,
-        );
-      }
-      if (notices.length) {
-        run.refs.notice.hidden = false;
-        run.refs.notice.className = 'notice';
-        run.refs.notice.textContent = notices.join(' ');
-      }
+      run.loadingMore = false;
+      run.batchState = null;
+      renderDatasetNotice(run);
       applyFilters(run);
     } catch (error) {
       if (controller.signal.aborted || error?.name === 'AbortError') return;
